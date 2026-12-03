@@ -1,17 +1,73 @@
 # Dedopplicate
 
-Find where an audio or video recording was made from the sound of aircraft flying over it.
+**A demonstrator of an advanced agentic workflow built with [Avalanche](https://pypi.org/project/avalanche-ai/):
+it finds where a recording was made from the aircraft you can hear in it, following the method in
+colsto's video ["I discovered a sound that leaks your exact location"](https://www.youtube.com/watch?v=UytYrhYLOKI).**
 
-A propeller plane or helicopter passing a microphone leaves a sliding tone in the spectrogram: its
-pitch drops as it goes by (the Doppler effect). The shape of that curve depends on the aircraft's
-speed, how close it passed, and when. Dedopplicate detects those curves, then searches the public
-ADS-B flight archive for aircraft that would have produced exactly those curves, at exactly those
-times, from one place on the ground. Two or more matching passes can pin a recording down to a
-few hundred metres.
+## The video that started it
 
-This is a rebuild of the method shown by **colsto** in
-["I discovered a sound that leaks your exact location"](https://www.youtube.com/watch?v=UytYrhYLOKI),
-turned into a pipeline with a review app. The idea and the method are theirs; the bugs are ours.
+In ["I discovered a sound that leaks your exact location"](https://www.youtube.com/watch?v=UytYrhYLOKI),
+**colsto** takes a raw audio recording of unknown location and works out where it was made.
+
+When a propeller plane or helicopter flies past a microphone, its engine tone slides down as it
+goes by (the Doppler effect). In a spectrogram that is a curve, and its shape gives the aircraft's
+speed, how close it passed and the exact second it was closest. Aircraft broadcast their
+positions (ADS-B), and volunteer networks archive them. So colsto measures the curves, then
+searches the flight archive for aircraft that would have made exactly those curves, at those
+times, from one spot on the ground. Two matching passes narrow it to a few hundred metres: in
+the video, a point in Oyster Bay, Long Island. The video also shows a silence check (no curve where an
+aircraft should have been heard rules a place out) and, in two follow-up videos, the same idea
+with thunder and lightning-strike data.
+
+The video solves one recording by hand. Dedopplicate turns that investigation into a repeatable
+workflow anyone can run on a new recording. The method is colsto's; this project reimplements it
+from the videos and contains none of their code or recordings.
+
+## What this project demonstrates
+
+The point is less the geolocation trick than how to build it: an investigation that needs
+signal processing, a large data search, judgment calls and a human now and then, expressed as
+typed [Avalanche](https://pypi.org/project/avalanche-ai/) workflows.
+
+- **Typed DAGs, readable from one file.** Three workflows (`detect`, `retrack`, `locate`) are
+  graphs of steps with Pydantic contracts between them. Each `flow.py` shows the whole topology.
+- **Deterministic wherever the algorithm is known.** Spectrograms, curve fitting, the US-wide
+  flight search and the final verdict are plain Python steps (`@ava.step`). No LLM is asked to
+  do arithmetic or physics.
+- **An agent only where judgment is needed.** One step, `review_tracks`, is a PredictRLM agent
+  (a main model plus a cheaper one for sub-queries, at most 12 iterations). It decides which
+  detected curves are real aircraft passes and which are machine hum, crossings or artefacts,
+  gives each a confidence, and writes the ambiguities a person should check in plain language.
+  Its instructions are the signature's docstring (`flows/detect/signature.py`).
+- **A deterministic gate after the agent.** The agent never starts the expensive search itself.
+  `gate_case` reads its labels plus hard measurements (fit quality, contrast, budget) and decides
+  *clear*, *ambiguous* or *insufficient*.
+- **A human only when needed.** Clear cases start the search on their own after a 10 s
+  cancellable countdown. Ambiguous ones open a review screen with the reasons; a person can tick
+  curves or draw a box around one, which runs the small `retrack` workflow and returns a fitted
+  curve.
+- **Parallel branches.** Aircraft curves and thunder are analysed side by side; flight data and
+  weather are fetched side by side.
+- **Observable.** Every run is visible step by step in the Avalanche operator UI; the review app
+  drives the operator through its REST API.
+
+The detect workflow, as written in `flows/detect/flow.py`:
+
+```python
+@ava.workflow(
+    input=DetectInput,
+    agent_defaults={'runtime': ava.runtimes.PredictRLM(lm=make_lm(LM), sub_lm=make_lm(SUB_LM),
+                                                       max_iterations=12)},
+)
+def detect():
+    spec = build_spectrogram(open_case())
+    tracks = detect_tracks(spec)
+    thunder = find_thunder(spec)
+    review = review_tracks(tracks)          # the agent step
+    return publish_review_packet(spec, tracks, review, thunder, gate_case(tracks, review, thunder))
+```
+
+How the pieces connect:
 
 ```
 upload ──► detect ──► clear?  ──yes──► (10 s cancellable countdown) ──► locate ──► map
@@ -19,6 +75,34 @@ upload ──► detect ──► clear?  ──yes──► (10 s cancellable c
                         no ──► review screen: candidates + why ambiguous; tick / trace curves ──► locate
                                           └── retrack (draw a box, get a fitted curve back)
 ```
+
+## How Avalanche made it easy
+
+Most of the work in this project is the physics and the search. Avalanche is what kept the rest
+small: the plumbing that usually turns a notebook investigation into a service.
+
+- **The graph is just function calls.** A step is a decorated Python function with typed
+  arguments. Calling `detect_tracks(spec)` inside `@ava.workflow` adds the node and its edge;
+  there is no wiring code, and the workflow input (`request`) reaches any step that asks for it by
+  type. The whole locate pipeline is eight lines in `flows/locate/flow.py`.
+- **Parallelism comes from the data flow.** `detect_tracks` and `find_thunder` both need only the
+  spectrogram, and `fetch_flights` and `fetch_weather` only the plan, so they run side by side
+  without any thread or queue code.
+- **An agent is a class and a decorator.** The reviewer is an `ava.Signature` (typed inputs, a
+  typed output, the instructions as its docstring) plus `@ava.agent_step`. The runtime (PredictRLM
+  with a main and a sub model) is declared once on the workflow, so switching from a ChatGPT
+  subscription to an API model is a setting, not a code change. The agent's answer comes back as
+  the same Pydantic model the rest of the pipeline uses, so the deterministic gate can check it.
+- **Typed contracts end to end.** Every step boundary is a Pydantic model, and the review app
+  reads and writes those same models (`dedopplicate/contracts.py`). A bad hand-off fails at the
+  boundary where it happens, not three steps later.
+- **The operator is the backend.** `ava operator` runs the workflows, keeps the run history,
+  shows each run step by step in its browser UI, and exposes a REST API to start, watch and cancel
+  runs. The review app (`app/server.py`) is a thin layer on that API: no job queue, worker pool or
+  run-state database of our own.
+- **Fast iteration.** The operator reloads the workflows when a file changes, so editing a step
+  and re-running a case took seconds. (It is also why runtime data lives outside the project
+  folder: a run started mid-reload fails.)
 
 **Status: research prototype.** It recovers the location of the video's own test clip (Oyster
 Bay, NY) and has been tried on a handful of live-cam recordings (see [Evals](#evals)). Expect
@@ -66,7 +150,7 @@ collide with another Avalanche project on the default 7433/7435. The app talks t
 hot reload: `cd app/web && npm run dev` (http://127.0.0.1:5173, proxies to the backend);
 `npm run build` refreshes what `run_app.sh` serves.
 
-## Workflows (`flows/`)
+## The workflows in detail (`flows/`)
 
 **detect** (`detect/flow.py::detect`), input `DetectInput{case_id, media_path, hints, budget}`
 1. `open_case`: copy the media into `cases/<id>/`, probe duration.
